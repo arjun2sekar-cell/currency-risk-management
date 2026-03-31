@@ -1,0 +1,9 @@
+.DS_Store
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+*.html
+*.pdf
+!report/*.pdf
+scripts/unhedged_portfolio_analysis.html

@@ -1,0 +1,807 @@
+---
+title: "Unhedged Portfolio Analysis"
+author: "Portfolio adaptation from original group project"
+date: "2025-12-12"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r}
+library(xts)
+library(tidyverse)
+library(evir)
+library("factoextra") 
+library(corrplot)
+utils_path <- if (file.exists(file.path("scripts", "utils.R"))) {
+  file.path("scripts", "utils.R")
+} else {
+  "utils.R"
+}
+source(utils_path)
+
+empirical_cdf <- function(x) {
+  rank(x, ties.method = "average") / (length(x) + 1)
+}
+```
+
+
+
+Portfolio Construction
+
+```{r}
+base_path <- data_path()
+
+clean_stock_data <- function(ticker, base_path) {
+  path <- file.path(base_path, paste0(ticker, ".csv"))
+  df <- read.csv(path) |> tail(-2)
+  
+  colnames(df)[1] <- "Date"
+  df$Date  <- as.Date(df$Date, "%Y-%m-%d")
+  df$Close <- as.numeric(df$Close)
+  
+  tibble(
+    Ticker = ticker,
+    Date   = df$Date[-1],
+    Close = df$Close[-1],
+    Return = diff(log(df$Close))
+  )
+}
+
+
+unhedged_tickers <- c(
+  "ADBE","SNPS","NVDA","NEM",
+  "SPAL.L","AVD","LLY","TMO","ISRG"
+)
+
+hedge_tickers <- c("BS6.SI","J36.SI")
+
+factors_exchange_tickers <- c("USD", "SGDUSD", "SP500")
+
+all_tickers <- c(unhedged_tickers, hedge_tickers, factors_exchange_tickers )
+
+all_data <- lapply(all_tickers, clean_stock_data, base_path = base_path) |>
+  bind_rows()
+
+# Align dates 
+# Get unique dates per ticker as plain vectors
+date_list <- split(all_data$Date, all_data$Ticker)
+date_list <- lapply(date_list, as.character)
+
+# Intersection of all date vectors
+valid_dates <- Reduce(intersect, date_list)
+
+# Convert back to Date
+valid_dates <- as.Date(valid_dates)
+
+# Filter
+all_data <- all_data[all_data$Date %in% valid_dates, ]
+
+# UNHEDGED 
+
+exchange_df <- all_data[all_data$Ticker == "SGDUSD", ]
+
+unhedged_returns <- function(ticker){
+  df_filtered <- all_data[all_data$Ticker == ticker, ]
+  df_filtered$unhedged_returns <- df_filtered$Return + exchange_df$Return
+  tibble(Ticker = ticker, Date = df_filtered$Date, Return = df_filtered$unhedged_returns)
+}
+
+unhedged_all_data <- lapply(unhedged_tickers, unhedged_returns) |>
+  bind_rows()
+
+# Build the matrix with exchange-adjusted returns
+unhedged_mat <- data.frame(Date = unique(unhedged_all_data$Date))
+for (t in unhedged_tickers) {
+  unhedged_mat[[t]] <-
+    unhedged_all_data[unhedged_all_data$Ticker == t, "Return"] |> pull()
+}
+
+w_unhedged <- rep(1/length(unhedged_tickers), length(unhedged_tickers))
+R_unhedged <- as.numeric(as.matrix(unhedged_mat[,-1]) %*% w_unhedged)
+
+unhedged_portfolio_returns <- tibble(
+  Date = valid_dates,
+  R_unhedged = R_unhedged
+)
+
+# HEDGED
+china_mat <- data.frame(Date = unique(all_data$Date))
+
+for (t in hedge_tickers) {
+  china_mat[[t]] <-
+    all_data[all_data$Ticker == t, "Return"] |> pull()
+}
+
+R_china <- rowMeans(china_mat[,-1])
+
+alpha_hedge <- 0.25   # hedge weight TBD 
+
+hedged_mat <- data.frame(Date = valid_dates)
+
+for (t in unhedged_tickers) {
+  hedged_mat[[t]] <- unhedged_mat[[t]]
+}
+
+for (t in hedge_tickers) {
+  hedged_mat[[t]] <- china_mat[[t]]
+
+}
+
+hedge_df <- tibble(
+  Date = valid_dates,
+  R_unhedged = unhedged_portfolio_returns$R_unhedged,
+  R_china = R_china
+)
+
+hedge_df <- hedge_df |>
+  mutate(
+    R_hedged = (1 - alpha_hedge) * R_unhedged +
+      alpha_hedge * R_china
+  )
+
+hedge_df |>
+  mutate(
+    CU_unhedged = cumsum(R_unhedged),
+    CU_hedged   = cumsum(R_hedged)
+  ) |>
+  select(Date, CU_unhedged, CU_hedged)
+
+```
+
+
+PLOTS
+```{r}
+
+stocks<-c("ADBE","SNPS","NVDA","NEM","SPAL.L", "AVD", "LLY", "TMO", "ISRG", "SP500")
+
+all_stocks_data<- all_data[all_data$Ticker %in% stocks, ]
+
+#STOCK PRICES (SP500 has separate scale on the right)
+
+# Separate SP500 data from other tickers
+sp500_data <- all_stocks_data[all_stocks_data$Ticker == "SP500", ]
+other_tickers <- stocks[stocks != "SP500"]
+other_data <- all_stocks_data[all_stocks_data$Ticker %in% other_tickers, ]
+
+# Increase top margin to accommodate legend
+par(mar = c(5, 4, 6, 5))
+
+# Plot the main stocks (without SP500)
+plot(NULL,
+     xlim = range(all_stocks_data$Date),
+     ylim = range(other_data$Close, na.rm = TRUE),
+     xlab = "Date", ylab = "Price",
+     main = "All Stock Prices",
+     xaxt = "n")
+
+axis.Date(1, at = seq(min(all_stocks_data$Date), max(all_stocks_data$Date), by = "year"),
+          format = "%Y")
+
+# Plot other tickers
+cols <- rainbow(length(other_tickers) + 1)  # +1 for SP500
+for (i in seq_along(other_tickers)) {
+  df <- all_stocks_data[all_stocks_data$Ticker == other_tickers[i], ]
+  lines(df$Date, df$Close, col = cols[i], lwd = 2)
+}
+
+# Add second y-axis for SP500
+par(new = TRUE)
+plot(sp500_data$Date, sp500_data$Close, 
+     type = "l", 
+     col = cols[length(cols)],  # Last color for SP500
+     lwd = 2,
+     axes = FALSE, 
+     xlab = "", 
+     ylab = "")
+
+# Add right y-axis for SP500
+axis(4, col = cols[length(cols)], col.axis = cols[length(cols)])
+mtext("SP500 Price", side = 4, line = 3, col = cols[length(cols)])
+
+# Update legend to include SP500
+legend("topleft", legend = c(other_tickers, "SP500"), col = cols, lwd = 2)
+
+
+
+#Plotting USD index and USDSGD exchange rate
+
+usd_data <- all_data[all_data$Ticker == "USD", ]
+sgdusd_data <- all_data[all_data$Ticker == "SGDUSD", ]
+
+
+plot(NULL,
+     xlim = range(all_data$Date),
+     ylim = range(usd_data$Close, na.rm = TRUE),
+     xlab = "Date", ylab = "Price",
+     main = "Exchange Rates and Dollar Index",
+     xaxt = "n")
+
+axis.Date(1, at = seq(min(all_data$Date), max(all_data$Date), by = "year"),
+          format = "%Y")
+
+
+cols <- rainbow(2) 
+lines(usd_data$Date, usd_data$Close, col = cols[1], lwd = 2)
+
+
+par(new = TRUE)
+plot(sgdusd_data$Date, sgdusd_data$Close, 
+     type = "l", 
+     col = cols[length(cols)],  
+     lwd = 2,
+     axes = FALSE, 
+     xlab = "", 
+     ylab = "")
+
+
+axis(4, col = cols[2], col.axis = cols[2])
+mtext("SGDUSD exchange rate", side = 4, line = 3, col = cols[2])
+
+legend("topleft", legend = c("USD", "SGDUSD"), col = cols, lwd = 2)
+
+
+#par(mfrow = c(2, 1))
+
+#STOCK RETURNS (EQUITY ONLY)
+
+plot(NULL,
+     xlim = range(all_stocks_data$Date),
+     ylim = range(all_stocks_data$Return, na.rm = TRUE),
+     xlab = "Date", ylab = "Log Return",
+     main = "All Stock Returns (Equity)")
+
+cols <- rainbow(length(unhedged_tickers))
+
+for (i in seq_along(unhedged_tickers)) {
+  df <- all_stocks_data[all_stocks_data$Ticker == unhedged_tickers[i], ]
+  lines(df$Date, df$Return, col = cols[i], lwd = 1.5)
+}
+
+legend("topleft", legend = unhedged_tickers, col = cols, lwd = 2)
+
+
+
+
+#STOCK RETURNS (EQUITY AND EXCHANGE)
+
+plot(NULL,
+     xlim = range(unhedged_all_data$Date),
+     ylim = range(unhedged_all_data$Return, na.rm = TRUE),
+     xlab = "Date", ylab = "Log Return",
+     main = "All Stock Returns (Equity and Exchange)")
+
+cols <- rainbow(length(unhedged_tickers))
+
+for (i in seq_along(unhedged_tickers)) {
+  df <- unhedged_all_data[unhedged_all_data$Ticker == unhedged_tickers[i], ]
+  lines(df$Date, df$Return, col = cols[i], lwd = 1.5)
+}
+
+legend("topleft", legend = unhedged_tickers, col = cols, lwd = 2)
+
+```
+
+
+```{r}
+
+#Factor Returns 
+
+factors <- c("USD", "SP500")
+factor_returns <- data.frame(matrix(ncol = 3, nrow = length(valid_dates)))
+colnames(factor_returns) <- c('Date', factors)
+factor_returns$Date <- valid_dates
+
+for (factor in factors){
+  factor_df <- all_data[all_data$Ticker==factor,]
+  factor_returns[[factor]] <-factor_df$Return
+}
+
+#Losses for Hedged and Unhedged Portfolios
+V0 <- 100000
+
+losses_unhedged <- -V0 * unhedged_portfolio_returns$R_unhedged
+
+loss_hedged <- -V0 * hedge_df$R_hedged
+```
+
+PART 3 
+
+```{r}
+thresholds <- c(0.9, 0.95, 0.99)
+
+VaR_unhedged <- quantile(losses_unhedged, probs = thresholds)
+VaR_hedged <- quantile(loss_hedged, probs = thresholds)
+
+ES_unhedged <- c()
+ES_hedged <- c()
+
+for (i in seq_along(VaR_unhedged)){
+  
+  ES_1 <- mean(losses_unhedged[losses_unhedged >= as.numeric(VaR_unhedged[i])])
+  ES_2 <- mean(loss_hedged[loss_hedged >= as.numeric(VaR_hedged[i])])
+  
+  ES_unhedged <- append(ES_unhedged, ES_1)
+  ES_hedged <- append(ES_hedged, ES_2)
+}
+
+cat("Unhedged VaR: ",VaR_unhedged,"\n")
+cat("Unhedged ES: ",ES_unhedged, "\n")
+
+cat("Hedged VaR: ",VaR_hedged, "\n")
+cat("Hedged ES: ",ES_hedged, "\n")
+
+
+
+#Fit pareto
+
+thresholds_pareto <- c(0.75, 0.9, 0.95, 0.99)
+
+fit_pareto <- function(dist, q){
+  
+  quan <- as.numeric(quantile(dist, probs = q))
+  exceed <- dist[dist >= quan] - quan
+  pareto_fit <- gpd(exceed, threshold = 0)
+  return(c(pareto_fit$par.ests, pareto_fit$n))
+}
+
+cat("Hedged Pareto Parameters: ", "\n")
+fit_pareto(losses_unhedged, 0.9)
+cat("Unhedged Pareto Parameters: ", "\n")
+fit_pareto(loss_hedged, 0.9)
+
+
+#Pareto VaR and ES
+
+pareto_VaR <- function(alpha, dist){
+  
+  my_pareto <- fit_pareto(dist, alpha)
+  
+  psi <- as.numeric(my_pareto[1])
+  beta <- as.numeric(my_pareto[2])
+  u <- as.numeric(quantile(dist, probs = alpha, type = 1))
+  F_inverse <- my_pareto[3]/length(dist)
+  
+  var <- u + (beta/psi) * ( ((1 - alpha)/F_inverse)^(-psi) - 1)
+  
+  return(var)
+}
+
+
+pareto_ES <- function(alpha, dist){
+  
+  my_pareto <- fit_pareto(dist, alpha)
+  
+  psi <- as.numeric(my_pareto[1])
+  beta <- as.numeric(my_pareto[2])
+  u <- as.numeric(quantile(dist, probs = alpha, type = 1))
+  F_inverse <- my_pareto[3]/length(dist)
+  
+  VaR_alpha <- u + (beta/psi) * ( ((1 - alpha)/F_inverse)^(-psi) - 1)
+  
+  ES <- (VaR_alpha + beta - (psi * u))/(1 -psi)
+  
+  return(ES)
+}
+
+
+cat("Unhedged Pareto VaR: ",pareto_VaR(0.9, losses_unhedged), "\n")
+cat("Unhedged Pareto ES: ", pareto_ES(0.9, losses_unhedged), "\n")
+
+
+cat("Hedged Pareto VaR: ", pareto_VaR(0.9, loss_hedged), "\n")
+cat("Hedged Pareto ES: ", pareto_ES(0.9, loss_hedged), "\n")
+```
+PART 5:
+
+Constructing copulas for economically meaningful pairs:
+```{r}
+
+tech_tickers <- c("ADBE","NVDA","SNPS")
+mat_tickers <- c("NEM","SPAL.L","AVD")
+
+
+tech_returns <- unhedged_all_data |>
+  filter(Ticker %in% tech_tickers) |>
+  group_by(Date) |>
+  summarise(R_tech = mean(Return), .groups="drop")
+
+mat_returns <- unhedged_all_data |>
+  filter(Ticker %in% mat_tickers) |>
+  group_by(Date) |>
+  summarise(R_mat = mean(Return), .groups="drop")
+
+usd_returns <- all_data |>
+  filter(Ticker == "USD") |>
+  select(Date, R_usd = Return)
+
+sp500_returns <- all_data |>
+  filter(Ticker == "SP500") |>
+  select(Date, R_sp = Return)
+
+sgd_returns <- all_data |>
+  filter(Ticker == "SGDUSD") |>
+  select(Date, R_sgd = Return)
+
+# Calculate losses
+
+tech_losses <- tech_returns |>
+  mutate(L_tech = -V0 * R_tech)
+
+materials_losses <- mat_returns |>
+  mutate(L_mat = -V0 * R_mat)
+
+usd_losses <- usd_returns |>
+  mutate(L_usd = -V0 * R_usd)
+
+sgd_losses <- sgd_returns |>
+  mutate(L_sgd = -V0 * R_sgd)
+
+sp500_losses <- sp500_returns |>
+  mutate(L_sp = -V0 * R_sp)
+
+unhedged_losses <- unhedged_portfolio_returns |>
+  mutate(L_uh = -V0 * R_unhedged)
+
+
+# Loss pairs to put into copulas
+# USD + SGD
+pair_usd_sgd <- usd_losses |>
+  inner_join(sgd_losses, by="Date") |>
+  select(L_usd, L_sgd)
+
+# USD + Materials
+pair_usd_mat <- usd_losses |>
+  inner_join(materials_losses, by="Date") |>
+  select(L_usd, L_mat)
+
+# Tech + S&P
+pair_tech_sp <- tech_losses |>
+  inner_join(sp500_losses, by="Date") |>
+  select(L_tech, L_sp)
+
+# Unhedged + S&P
+pair_uh_sp <- unhedged_losses |>
+  inner_join(sp500_losses, by="Date") |>
+  select(all_of(c("L_uh", "L_sp")))
+
+fit_best_biv_copula <- function(loss_pair) {
+  X <- as.matrix(loss_pair)
+  X <- X[complete.cases(X), ] # handle missing values
+  U <- apply(X, 2, empirical_cdf)
+
+  kendall_tau  <- cor(U[, 1], U[, 2], method = "kendall")
+  spearman_rho <- cor(U[, 1], U[, 2], method = "spearman")
+  rho_implied  <- sin(pi * kendall_tau / 2)
+  
+  return(list(
+    best_copula = "Empirical rank-based summary only",
+    loglikelihoods = NA,
+    AIC = NA,
+    kendall_tau = kendall_tau,
+    spearman_rho = spearman_rho,
+    implied_rho = rho_implied,
+    note = "Parametric copula fitting omitted in this cleaned notebook because the original qrmtools/copula stack is not portable on this machine."
+  ))
+}
+
+```
+
+Using best fit copula fxn
+```{r}
+
+fit_best_biv_copula(pair_usd_sgd)
+fit_best_biv_copula(pair_usd_mat)
+fit_best_biv_copula(pair_tech_sp)
+fit_best_biv_copula(pair_uh_sp)
+```
+Plots:
+```{r}
+#USD - SGD Plots
+
+X_usd_sgd <- as.matrix(pair_usd_sgd)
+X_usd_sgd <- X_usd_sgd[complete.cases(X_usd_sgd), ]
+
+# Loss scatter
+plot(X_usd_sgd,
+     col = rgb(0,0,1,0.25), pch = 16, cex = 0.6,
+     xlab = "USD Loss",
+     ylab = "SGD Loss",
+     main = "USD–SGD Losses")
+
+# Empirical copula
+U_usd_sgd <- apply(X_usd_sgd, 2, empirical_cdf)
+
+plot(U_usd_sgd,
+     col = rgb(1,0,0,0.25), pch = 16, cex = 0.5,
+     xlab = "U(USD)",
+     ylab = "U(SGD)",
+     main = "Empirical Copula: USD–SGD")
+
+abline(h = c(0.25, 0.5, 0.75),
+       v = c(0.25, 0.5, 0.75),
+       col = "grey", lty = 2)
+
+# Tech - S&P 500 Plots
+
+X_tech_sp <- as.matrix(pair_tech_sp)
+X_tech_sp <- X_tech_sp[complete.cases(X_tech_sp), ]
+
+# Loss scatter
+plot(X_tech_sp,
+     col = rgb(0,0,1,0.25), pch = 16, cex = 0.6,
+     xlab = "Tech Loss",
+     ylab = "S&P Loss",
+     main = "Tech–S&P Losses")
+
+# Empirical copula
+U_tech_sp <- apply(X_tech_sp, 2, empirical_cdf)
+
+plot(U_tech_sp,
+     col = rgb(1,0,0,0.25), pch = 16, cex = 0.5,
+     xlab = "U(Tech)",
+     ylab = "U(S&P)",
+     main = "Empirical Copula: Tech–S&P")
+
+abline(h = c(0.25, 0.5, 0.75),
+       v = c(0.25, 0.5, 0.75),
+       col = "grey", lty = 2)
+
+```
+
+
+PCA FOR UNHEDGED PORTFOLIO: 
+
+```{r}
+#SPECTRAL DECOMPOSITION
+#covariance matrix
+returns_df <- unhedged_mat[, -1]
+S_unhedged <- var(returns_df)
+tmp.eigen_uh <- eigen(S_unhedged)
+L_unhedged <- diag(tmp.eigen_uh$values)  # Eigenvalues
+G_unhedged <- tmp.eigen_uh$vectors       # Eigenvectors 
+
+# Verify decomposition: S should equal GLG'
+check_uh <- G_unhedged %*% L_unhedged %*% t(G_unhedged)
+max(abs(S_unhedged - check_uh)) 
+
+#PCA COMPUTATION
+# Use cor=TRUE for correlation matrix if variables have different scales
+out_unhedged <- princomp(returns_df, cor = FALSE)  # Using covariance matrix
+# Display variance explained by each component
+summary(out_unhedged)
+
+# Loadings: weights for constructing PCs from original variables.
+# Large absolute values indicate strong contribution.
+out_unhedged$loadings
+
+# PC variances
+PC.variances_uh <- out_unhedged$sdev^2
+sum.PCvariances_uh <- sum(PC.variances_uh)
+
+# Original variance (trace of covariance matrix)
+traceS_unhedged <- sum(diag(S_unhedged))
+cat(sum.PCvariances_uh, traceS_unhedged) 
+
+
+# Cumulative variance contribution
+ratio_unhedged <- cumsum(PC.variances_uh)/sum(PC.variances_uh)
+ratio_unhedged
+
+
+```
+
+PCA FOR HEDGED PORTFOLIO: 
+
+```{r}
+#SPECTRAL DECOMPOSITION
+#covariance matrix
+returns_df_h <- hedged_mat[,-1]
+S_hedged <- var(returns_df_h) #wrong dataframe
+tmp.eigen_h <- eigen(S_hedged)
+L_hedged <- diag(tmp.eigen_h$values)  # Eigenvalues
+G_hedged <- tmp.eigen_h$vectors       # Eigenvectors 
+
+# Verify decomposition: S should equal GLG'
+check_h <- G_hedged %*% L_hedged %*% t(G_hedged)
+max(abs(S_hedged - check_h)) 
+
+#PCA COMPUTATION
+# Use cor=TRUE for correlation matrix if variables have different scales
+out_hedged <- princomp(returns_df_h, cor = FALSE)  # Using covariance matrix #WRONG DATAFRAME
+# Display variance explained by each component
+summary(out_hedged)
+
+# Loadings: weights for constructing PCs from original variables.
+# Large absolute values indicate strong contribution.
+out_hedged$loadings
+
+# PC variances
+PC.variances_h <- out_hedged$sdev^2
+sum.PCvariances_h <- sum(PC.variances_h)
+
+# Original variance (trace of covariance matrix)
+traceS_hedged <- sum(diag(S_hedged))
+cat(sum.PCvariances_h, traceS_hedged) 
+
+
+# Cumulative variance contribution
+ratio_hedged <- cumsum(PC.variances_h)/sum(PC.variances_h)
+ratio_hedged
+```
+
+
+
+Visualization (Unhedged and Hedged):
+
+```{r}
+#UNHEDGED
+# Scree plot: eigenvalues in descending order 
+fviz_eig(out_unhedged, 
+         addlabels = TRUE,        # Add percentage labels
+         main = "Scree Plot: Eigenvalues of Principal Components (Unhedged Portfolio)",
+         xlab = "Principal Components",
+         ylab = "Percentage of Variance Explained")
+
+# Biplot: Shows both loadings and scores 
+fviz_pca_var(out_unhedged,
+             col.var = "contrib",     # Color by contribution magnitude
+             gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"),  
+             repel = TRUE,            # Avoid label overlap
+             title = "PCA Variable Factor Map (Unhedged Portfolio)",
+             legend.title = "Contribution")
+
+#HEDGED
+
+# Scree plot: eigenvalues in descending order 
+fviz_eig(out_hedged, 
+         addlabels = TRUE,        # Add percentage labels
+         main = "Scree Plot: Eigenvalues of Principal Components (Hedged Portfolio)",
+         xlab = "Principal Components",
+         ylab = "Percentage of Variance Explained")
+
+# Biplot: Shows both loadings and scores 
+fviz_pca_var(out_hedged,
+             col.var = "contrib",     # Color by contribution magnitude
+             gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"),  
+             repel = TRUE,            # Avoid label overlap
+             title = "PCA Variable Factor Map (Hedged Portfolio)",
+             legend.title = "Contribution")
+
+```
+
+```{r}
+#Factor Returns
+
+USD_returns <-factor_returns[,"USD"]
+SP_returns <- factor_returns[,"SP500"]
+pc1_uh <- out_unhedged$scores[,1]
+pc1_h <- out_unhedged$scores[,1]
+
+
+#Defining Pairs
+usd_pc1_uh <- data.frame(
+  USD = USD_returns,
+  PC1 = pc1_uh
+)
+
+sp_pc1_uh <- data.frame(
+  SP500 = SP_returns,
+  PC1 = pc1_uh
+)
+
+usd_pc1_h <- data.frame(
+  USD = USD_returns,
+  PC1 = pc1_h
+)
+
+sp_pc1_h <- data.frame(
+  SP500 = SP_returns,
+  PC1 = pc1_h
+)
+
+#fitting Copulas
+fit_best_biv_copula(usd_pc1_uh)
+fit_best_biv_copula(sp_pc1_uh)
+fit_best_biv_copula(usd_pc1_h)
+fit_best_biv_copula(sp_pc1_h)
+```
+
+
+Finding dependence structure for first component and 2 factors (UNHEDGED)
+```{r}
+
+cop_data_uh <- data.frame(
+  USD = USD_returns,
+  SP500 = SP_returns,
+  PC1 = pc1_uh
+)
+
+cop_data_h <- data.frame(
+  USD = USD_returns,
+  SP500 = SP_returns,
+  PC1 = pc1_h
+)
+
+#Visualizations for Unhedged Portfolio
+pairs(cop_data_uh, main="Principal Component and Factor Dependencies (Unhedged)",
+      col=rgb(0, 0, 1, 0.2), pch=16, cex=0.5,
+      labels=c("USD", "SP500", "PC1 unhedged"))
+
+#Making Uniform
+copula_data_uh <- apply(cop_data_uh, 2, empirical_cdf)
+
+#check they are uniform
+par(mfrow=c(2,2))
+for(i in 1:3) {
+  hist(copula_data_uh[,i], breaks=20, probability=TRUE,
+       main=paste("Marginal", colnames(copula_data_uh)[i]),
+       xlab="Uniform Transform", col="lightblue")
+  abline(h=1, col="red", lty=2)
+}
+
+# Visualise pairwise copulas
+pairs(copula_data_uh, main="Empirical Copulas: Principal Component and Factors (Unhedged)",
+      col=rgb(1, 0, 0, 0.2), pch=16, cex=0.5,
+      labels=c("USD", "SP500", "PC1 unhedged"))
+
+
+
+
+#Visualizations for Hedged Portfolio
+pairs(cop_data_h, main="Principal Component and Factor Dependencies (Hedged)",
+      col=rgb(0, 0, 1, 0.2), pch=16, cex=0.5,
+      labels=c("USD", "SP500", "PC1 hedged"))
+
+#making uniform
+copula_data_h <- apply(cop_data_h, 2, empirical_cdf)
+
+#check they are uniform
+par(mfrow=c(2,2))
+for(i in 1:3) {
+  hist(copula_data_h[,i], breaks=20, probability=TRUE,
+       main=paste("Marginal", colnames(copula_data_h)[i]),
+       xlab="Uniform Transform", col="lightblue")
+  abline(h=1, col="red", lty=2)
+}
+
+# Visualise pairwise copulas
+pairs(copula_data_h, main="Empirical Copulas: Principal Component and Factors (Hedged)",
+      col=rgb(1, 0, 0, 0.2), pch=16, cex=0.5,
+      labels=c("USD", "SP500", "PC1 hedged"))
+
+
+```
+
+
+
+
+
+
+CORRELATION PLOTS HEDGED AND UNHEDGED
+```{r}
+# Spearman correlations for all pairs.
+copula_uh_corr <- cor(copula_data_uh, method = "spearman")
+copula_uh_corr
+
+# Visualise correlation matrix
+
+corrplot(copula_uh_corr, method="number", type="upper",
+         title="Spearman Correlations: PC 1 and Factors (Unhedged)",
+         mar=c(0,0,2,0))
+
+
+# Spearman correlations for all pairs.
+copula_h_corr <- cor(copula_data_h, method = "spearman")
+copula_h_corr
+
+# Visualise correlation matrix
+
+corrplot(copula_h_corr, method="number", type="upper",
+         title="Spearman Correlations: PC 1 and Factors (Hedged)",
+         mar=c(0,0,2,0))
+```
+
